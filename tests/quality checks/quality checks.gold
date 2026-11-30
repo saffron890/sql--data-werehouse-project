@@ -1,0 +1,131 @@
+/*
+===========================================================================
+Quality Checks: Gold Layer
+===========================================================================
+Script Purpose:
+    Checks the gold views for duplicate keys, broken links between the
+    fact table and the dimensions, and row counts that don't line up
+    with the silver layer.
+
+    Unless a check says otherwise: no results = pass.
+
+Usage:
+    Run these after creating the gold views (ddl_gold.sql).
+    Highlight one check at a time and run it, or run the whole file
+    and look through the result tabs.
+===========================================================================
+*/
+
+USE DataWarehouse;
+GO
+
+---------------------------------------------------------------------------
+-- gold.dim_customers
+---------------------------------------------------------------------------
+
+-- Duplicate customer ids after joining the CRM and ERP tables
+-- Expectation: no results
+SELECT customer_id, COUNT(*) AS duplicates
+FROM gold.dim_customers
+GROUP BY customer_id
+HAVING COUNT(*) > 1;
+
+-- Duplicate surrogate keys
+-- Expectation: no results
+SELECT customer_key, COUNT(*) AS duplicates
+FROM gold.dim_customers
+GROUP BY customer_key
+HAVING COUNT(*) > 1;
+
+-- Gender integration: how the CRM and ERP values combine
+-- Expectation: CRM value wins unless it is 'n/a', then the ERP value is used
+SELECT DISTINCT
+    ci.cst_gndr AS crm_gender,
+    ca.gen      AS erp_gender,
+    CASE WHEN ci.cst_gndr != 'n/a' THEN ci.cst_gndr
+         ELSE COALESCE(ca.gen, 'n/a')
+    END         AS final_gender
+FROM silver.crm_cust_info ci
+LEFT JOIN silver.erp_CUST_AZ12 ca
+    ON ci.cst_key = ca.cid
+LEFT JOIN silver.erp_LOC_A101 la
+    ON ci.cst_key = la.cid
+ORDER BY 1, 2;
+
+-- Standardised values
+-- Expectation: only Male / Female / n/a, and Single / Married / n/a
+SELECT DISTINCT gender FROM gold.dim_customers;
+SELECT DISTINCT marital_status FROM gold.dim_customers;
+
+-- Customers with no country (the ERP location match is missing)
+-- Expectation: no results, or only a small, explainable number
+SELECT customer_id, customer_number, country
+FROM gold.dim_customers
+WHERE country IS NULL;
+
+
+---------------------------------------------------------------------------
+-- gold.dim_products
+---------------------------------------------------------------------------
+
+-- Duplicate product numbers (only current products should be in the view)
+-- Expectation: no results
+SELECT product_number, COUNT(*) AS duplicates
+FROM gold.dim_products
+GROUP BY product_number
+HAVING COUNT(*) > 1;
+
+-- Duplicate surrogate keys
+-- Expectation: no results
+SELECT product_key, COUNT(*) AS duplicates
+FROM gold.dim_products
+GROUP BY product_key
+HAVING COUNT(*) > 1;
+
+-- Products with no category (the ERP category match is missing)
+-- Expectation: no results, or only a small, explainable number
+SELECT product_id, product_number, category_id, category
+FROM gold.dim_products
+WHERE category IS NULL;
+
+-- Standardised product lines
+-- Expectation: only Mountain / Road / Other Sales / Touring / n/a
+SELECT DISTINCT product_line FROM gold.dim_products;
+
+
+---------------------------------------------------------------------------
+-- gold.fact_sales
+---------------------------------------------------------------------------
+
+-- Foreign key integrity: sales rows with no matching customer or product
+-- Expectation: no results
+SELECT *
+FROM gold.fact_sales f
+LEFT JOIN gold.dim_customers c
+    ON c.customer_key = f.customer_key
+LEFT JOIN gold.dim_products p
+    ON p.product_key = f.product_key
+WHERE p.product_key IS NULL
+   OR c.customer_key IS NULL;
+
+-- Sales rows with a NULL key
+-- Expectation: no results
+SELECT order_number, product_key, customer_key
+FROM gold.fact_sales
+WHERE product_key IS NULL
+   OR customer_key IS NULL;
+
+-- Row count: the fact view should have the same number of rows as silver
+-- (more rows in gold means the joins have created duplicates)
+-- Expectation: both counts are the same
+SELECT 'silver.crm_sales_details' AS source, COUNT(*) AS row_count FROM silver.crm_sales_details
+UNION ALL
+SELECT 'gold.fact_sales', COUNT(*) FROM gold.fact_sales;
+
+-- Business rule: sales_amount = quantity * price
+-- Expectation: no results
+SELECT order_number, sales_amount, quantity, price
+FROM gold.fact_sales
+WHERE sales_amount != quantity * price
+   OR sales_amount IS NULL OR quantity IS NULL OR price IS NULL
+   OR sales_amount <= 0 OR quantity <= 0 OR price <= 0;
